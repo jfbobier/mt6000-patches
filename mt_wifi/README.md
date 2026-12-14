@@ -60,6 +60,25 @@ differs, **stop**: the offsets will be wrong. The module is not stripped, so
 the association handler that the symbol table mislabels as
 `IAPP_L2_Update_Frame_Send`) if you want to re-derive the fix for another build.
 
+## Two ways to get the patched module
+
+**A. Patch it yourself (preferred).** `patch-mt_wifi.py` below. You start from
+your own router's file and can inspect exactly what changes.
+
+**B. Download the ready-made file from the
+[Releases page](https://github.com/jfbobier/mt6000-patches/releases)**
+(`mt_wifi.ko.patched`). It is the output of option A, byte for byte. It is
+**only** valid if your router's stock module has the SHA-256 listed above;
+compare before you install. The file is deliberately **not** named
+`mt_wifi.ko`: you must rename it and copy it into place yourself (step 4
+below), so nothing can install it by accident.
+
+A kernel version match is **not** enough. `mt_wifi.ko` is a vendor binary that
+GL.iNet rebuilds with each firmware release, and it must match its sibling
+modules (`mtkhnat`, `conninfra`, `mtk_warp`). Unlike the exFAT module, it is not
+rebuilt from source here. Other firmware versions *may* ship a byte-identical
+`mt_wifi.ko`, but that is unverified: check the hash.
+
 ## Apply
 
 ```sh

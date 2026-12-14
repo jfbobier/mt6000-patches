@@ -39,6 +39,12 @@ This repository was previously named `exfat-mt6000-fix`; the old URL redirects.
 
 ## License
 
-GPL-2.0, see [LICENSE](LICENSE). The repository contains no MediaTek or GL.iNet
-binaries: the `mt_wifi` patch is a script that edits a file you extract from
-your own router.
+GPL-2.0, see [LICENSE](LICENSE), for everything written here (scripts,
+documentation, and the rebuilt exFAT driver, which is GPL software).
+
+The **`mt_wifi.ko.patched` release asset is different**: it is MediaTek's
+proprietary `mt_wifi` driver as shipped by GL.iNet, with 9 bytes changed. It is
+**not** GPL, no license to it is granted by this repository, and it is shared
+only as a convenience for owners of that exact firmware build, who already hold
+the original file. The repository tree itself contains no MediaTek or GL.iNet
+binary; the patch script is the source of truth.
