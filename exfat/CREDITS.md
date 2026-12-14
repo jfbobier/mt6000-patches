@@ -50,7 +50,7 @@ binary of **unmodified** upstream tag 6.0.0. No changes to driver behaviour.
 
 Because the compiled module is a derivative work of the GPLv2-licensed
 linux-exfat-oot driver, this repository is distributed under the
-**GNU General Public License, version 2**. See [LICENSE](LICENSE).
+**GNU General Public License, version 2**. See [LICENSE](../LICENSE).
 
 The driver's own copyright and license notices remain with upstream; nothing
 here supersedes them.
