@@ -1,17 +1,24 @@
-# exfat.ko overflow fix for GL.iNet Flint 2 (GL-MT6000) used as a NAS
+# exFAT drivers for GL.iNet Flint 2 (GL-MT6000)
 
 > Part of [mt6000-patches](../README.md). Unofficial, at your own risk: read the
 > warning in the top-level README before applying anything here.
 
-A rebuilt `exfat.ko` for the GL.iNet GL-MT6000 ("Flint 2") that fixes a
-large-partition integer-overflow bug in the exFAT driver
-([CVE-2022-48665](https://nvd.nist.gov/vuln/detail/CVE-2022-48665)). The bug
-silently corrupts **directory entries** on exFAT volumes once the disk grows
-past roughly 1.1 TB of used space, and can surface as corrupted files.
+## Choose a build
 
-If you use a Flint 2 as a NAS with a large exFAT disk, you may be affected.
-This is a small, specific audience — but if you're in it, this is likely the
-bug you're chasing.
+Both builds target GL.iNet 4.8.4 with ARM64 Linux 5.4.238 and fix the
+large-volume directory overflow ([CVE-2022-48665](https://nvd.nist.gov/vuln/detail/CVE-2022-48665)).
+
+| Build | When to choose it | Instructions |
+|---|---|---|
+| **6.0.0** | The original overflow fix with upstream file growth behavior | [Build](BUILD.md), [verify](VERIFY.md), [install](INSTALL.md) |
+| **[6.0.0-vdl1](vdl/)** | Optional backport for applications that size files before writing them | [Source, tests and install](vdl/), [GitHub prerelease](https://github.com/jfbobier/mt6000-patches/releases/tag/exfat-fw4.8.4-vdl1) |
+
+**Before downgrading** read the [VDL recovery notes](vdl/#recovery).
+A partially initialized file may appear short or empty with 6.0.0. The
+vdl1 release requires a manual rename from `.ko.patched` after verification.
+
+The remaining sections cover the original overflow fix. Deferred growth
+can also help smaller volumes.
 
 ---
 
@@ -108,11 +115,10 @@ a filesystem that holds your files.
   but different struct layouts, the module reads kernel structures at the wrong
   offsets. On a NAS that means silent data loss — the exact thing you came here
   to fix. [VERIFY.md](VERIFY.md) exists to catch this; run it.
-- **Worst realistic case is data corruption, not a dead router.** This will
-  **not** brick the device. The exFAT module only loads when an exFAT volume is
-  mounted, so even a module that panics on mount is recovered by a reboot — as
-  long as you have **not** yet copied it into `/lib/modules/`. Until you make it
-  permanent, a reboot always returns you to the stock module.
+- **Reboot and data risks.** A bad module can panic the kernel. The
+  firmware can autoload exFAT on boot. A reboot can restore an older
+  binary after a RAM-only test, but it cannot undo writes to the volume.
+  Test with a disposable disk first and keep production disks disconnected.
 
 **Before you load anything:** save a copy of your current, working `exfat.ko`
 so you have a known-good rollback. [INSTALL.md](INSTALL.md) shows how.
@@ -125,7 +131,7 @@ you start.
 
 ## Scope and honest limitations
 
-**Tested configuration (the only one actually verified):**
+**Original 6.0.0 test results.** See [vdl/](vdl/) for the separate VDL tests.
 
 | Item | Value |
 |---|---|
@@ -149,9 +155,9 @@ from 5.19.x sources on a >2TB-capable exFAT volume. But other devices almost
 certainly have a different kernel config, so **do not** load this prebuilt
 module on them. Build your own following [BUILD.md](BUILD.md) and verify it.
 
-**Kernels before 5.19:** not affected at all. The bug was introduced in 5.19.
-Older GL.iNet firmware on a pre-5.19 kernel never had this problem, and this
-module won't load there anyway.
+**Kernel and driver versions differ on this device.** The 5.19 regression
+can affect earlier kernels that load a backported 5.19.x exFAT module.
+Check which driver your router actually uses.
 
 **This is a 2022 snapshot, not a current security baseline.** Tag 6.0.0 was
 chosen specifically for the overflow fix. Newer exFAT bugs have been found and
@@ -168,8 +174,9 @@ by Namjae Jeon and contributors. The overflow fix
 ([commit `2e9ceb6728f1`](https://nvd.nist.gov/vuln/detail/CVE-2022-48665)) is by
 Yuezhang Mo. All credit for the actual driver and the fix belongs upstream.
 
-This repository contains only build scripts, documentation, and a compiled
-binary of unmodified upstream tag 6.0.0. It adds no changes to the driver source.
+The original module uses unmodified upstream tag 6.0.0. The optional
+[VDL patch](vdl/exfat-6.0.0-vdl1.patch) adapts later upstream work to
+5.4.238. See [CREDITS.md](CREDITS.md) for both builds.
 
 Because the compiled module is a derivative work of the GPLv2-licensed driver,
 everything here is distributed under the **GNU General Public License v2.0**.

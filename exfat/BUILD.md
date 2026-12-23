@@ -1,5 +1,9 @@
 # BUILD.md — build exfat.ko yourself
 
+> This guide builds the baseline 6.0.0 module. For 6.0.0-vdl1, use
+> steps 1 and 2 for prerequisites and the router config, then switch to
+> [the VDL build instructions](vdl/#build-and-verify).
+
 This is the recommended path. Building against **your own** kernel config
 sidesteps the whole risk of loading a module built for a slightly different
 system, and it keeps working after firmware updates (rebuild against the new
@@ -174,7 +178,7 @@ to:
 That is the entire fix — one insertion, two deletions. Both approaches produce a
 correct module; 6.0.0 also includes a handful of later directory-handling
 correctness fixes, while the 5.19.1+patch approach stays byte-for-byte closest
-to the vendor build. The prebuilt binary in this repo is the **6.0.0** build.
+to the vendor build. The baseline binary in [prebuilt/](prebuilt/) is the **6.0.0** build.
 
 ---
 

@@ -1,4 +1,11 @@
-# prebuilt/
+# Original 6.0.0 overflow fix
+
+For the optional **6.0.0-vdl1** build see the
+[separate prerelease](https://github.com/jfbobier/mt6000-patches/releases/tag/exfat-fw4.8.4-vdl1)
+and [VDL recovery instructions](../vdl/#recovery). That asset ends in
+`.ko.patched` and requires a manual rename.
+
+## Baseline files
 
 Drop the compiled module here before publishing:
 

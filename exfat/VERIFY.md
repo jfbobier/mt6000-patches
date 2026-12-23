@@ -11,7 +11,14 @@ vermagic can't). Run both.
 
 ---
 
-## Reference values for the prebuilt module
+## Optional 6.0.0-vdl1 release
+
+Check the [vdl1 checksum](vdl/SHA256SUMS) before manually renaming the
+`.ko.patched` file. Its srcversion is `E6798FFBDE7EF517CA05703`.
+Both builds use the same vermagic and require the checks below. For vdl1
+use the [VDL installation and recovery guide](vdl/#trial-and-installation).
+
+## Reference values for the original 6.0.0 module
 
 If you're using the prebuilt binary from [`prebuilt/`](prebuilt/), these are the
 expected identity values. Confirm them before anything else.
@@ -24,7 +31,7 @@ expected identity values. Confirm them before anything else.
 | built from | linux-exfat-oot tag 6.0.0, commit `bed6b02` |
 
 ```sh
-sha256sum prebuilt/exfat.ko
+sha256sum prebuilt/exfat-6.0.0.ko
 # must print: edcf4b4a3dbc95f2c4fb4e02e95f97cf5b0cd72b1d2eb10e655a46b77aa28660
 ```
 
@@ -119,8 +126,9 @@ grep -oE '#(0x)?[0-9a-fx]+\]' candidate.asm | sort -u > candidate.off
 diff stock.off candidate.off
 ```
 
-**If the offsets match (especially `#920` for `s_fs_info`): the module is
-ABI-compatible. Safe to proceed to [INSTALL.md](INSTALL.md).**
+Matching offsets in one function rule out some layout errors. Other
+struct fields and exported symbols still need to match. Treat this as
+a screening check and test on a disposable filesystem.
 
 **If any struct offset differs: stop.** Your kernel's config differs from the
 one the module was built against. Loading it risks silent corruption. Build your

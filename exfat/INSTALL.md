@@ -1,12 +1,18 @@
 # INSTALL.md — load, roll back, and make it persist
 
+> **These instructions cover plain 6.0.0.** For 6.0.0-vdl1 use
+> [the VDL trial and installation guide](vdl/#trial-and-installation).
+> If a disk has been used with deferred growth, follow [VDL recovery](vdl/#recovery)
+> before booting or mounting with an older driver. Partially initialized
+> files may appear truncated with an older reader.
+
 Before doing anything here, you should have already run the checks in
 [VERIFY.md](VERIFY.md). Do not load a module that hasn't passed them.
 
-The safe sequence is: **save a rollback → load in memory only → test → only then
-make it permanent.** At every stage before the final copy, a reboot returns you
-to your known-good module, because the exFAT module only loads when an exFAT
-volume is mounted.
+Save a backup, load the candidate in memory and test on a disposable volume
+before making it permanent. The boot loader for modules can load exFAT
+before the first mount. A reboot after a RAM-only test restores the previous
+module on disk. It cannot undo filesystem changes.
 
 Router IP is assumed to be `192.168.8.1` and the mount point `/mnt/sda1` —
 adjust to your setup. Run router commands over SSH as root.
@@ -69,8 +75,7 @@ mount -t exfat -o rw,noatime,nodiratime,uid=65534,gid=65534,fmask=0000,dmask=000
 (Check your current options first with `mount | grep sda1` *before* unmounting,
 and reuse exactly those.)
 
-At this point nothing in `/lib/modules/` has changed. **A reboot reverts to
-stock.** This is your safe test window.
+The file in `/lib/modules/` is still the previously installed module.
 
 ---
 
@@ -98,8 +103,8 @@ firmware; if it's missing, `opkg update && opkg install exfatprogs`.
 Run `fsck` on an **unmounted** volume for an authoritative result — a mounted
 filesystem may hold dirty state not yet on disk.
 
-If anything looks wrong (fsck errors, checksum mismatches, exFAT messages in
-`dmesg`), **reboot** rather than debugging live. You'll land back on stock.
+If checks fail, stop writes, preserve logs and keep the disk unmounted
+while investigating. Check the installed driver before reconnecting it.
 
 ---
 
@@ -128,6 +133,10 @@ information you'll get anyway on the next restart. If you do reboot, confirm wit
 
 ## Rollback
 
+**Stop here if the volume may contain partial VDL files.** See
+[recovery with a compatible reader](vdl/#recovery) first. The commands
+below only replace the module on disk.
+
 Two levels, both one-liners. Keep all three module files in `/root`
 (they're tiny — well under 350 KB combined).
 
@@ -144,6 +153,7 @@ Then either reboot, or `umount → rmmod exfat → insmod <the module>`.
 **Identifying what's loaded** at any time:
 
 ```
+srcversion E6798FFBDE7EF517CA05703  -> optional 6.0.0-vdl1
 srcversion FB95152C6D726BE4D3D782B  -> the prebuilt 6.0.0 fixed module
 srcversion <your own value>          -> a module you built yourself
 srcversion empty                     -> GL.iNet stock (buggy)

@@ -30,6 +30,20 @@ if [ -z "$CAND" ] || [ ! -f "$CAND" ]; then
 	exit 2
 fi
 
+if [ -n "$STOCK" ] && [ ! -f "$STOCK" ]; then
+    echo "Working reference module not found: $STOCK" >&2
+    exit 2
+fi
+work=$(mktemp -d) || exit 1
+trap 'rm -f "$work"/{stock,cand}.{asm,off}; rmdir "$work"' EXIT
+
+extract_offsets() {
+    local mod=$1 out=$2
+    "$OBJDUMP" -d "$mod" | sed -n '/<exfat_zeroed_cluster>:/,/^$/p' > "$out.asm" &&
+        grep -oE '#(0x)?[0-9a-fA-F]+\]' "$out.asm" | sort -u > "$out.off" &&
+        test -s "$out.off"
+}
+
 fail=0
 
 echo "=== Gate 1: vermagic ==="
@@ -46,36 +60,29 @@ fi
 echo
 
 echo "=== Fix presence: exfat_zeroed_cluster ==="
-NSXTW=$("$OBJDUMP" -d "$CAND" 2>/dev/null | sed -n '/<exfat_zeroed_cluster>:/,/^$/p' | grep -c sxtw)
-echo "sxtw count in loop: $NSXTW  (0 = fixed, 64-bit counter)"
-if [ "$NSXTW" -ne 0 ]; then
-	echo "-> WARNING: sxtw present; candidate may still have the overflow bug."
+if ! extract_offsets "$CAND" "$work/cand"; then
+    echo "Cannot inspect exfat_zeroed_cluster in candidate. Stop." >&2
+    exit 1
 fi
-echo
+NSXTW=$(grep -c sxtw "$work/cand.asm")
+echo "sxtw count in exfat_zeroed_cluster: $NSXTW"
+if [ "$NSXTW" -ne 0 ]; then
+    echo "Unexpected sign extension. Inspect the counter before loading."
+    fail=1
+fi
 
-if [ -n "$STOCK" ] && [ -f "$STOCK" ]; then
-	echo "=== Gate 2: struct offsets vs stock ==="
-	fn=exfat_zeroed_cluster
-	"$OBJDUMP" -d "$STOCK" | sed -n "/<$fn>:/,/^$/p" \
-		| grep -oE '#(0x)?[0-9a-fx]+\]' | sort -u > /tmp/stock.off
-	"$OBJDUMP" -d "$CAND"  | sed -n "/<$fn>:/,/^$/p" \
-		| grep -oE '#(0x)?[0-9a-fx]+\]' | sort -u > /tmp/cand.off
-
-	# the key field: s_fs_info, seen as [x??, #920] on the tested build
-	echo "-- checking key offset #920 (super_block->s_fs_info)"
-	if "$OBJDUMP" -d "$STOCK" | sed -n "/<$fn>:/,/^$/p" | grep -q '#920\]'; then
-		if "$OBJDUMP" -d "$CAND" | sed -n "/<$fn>:/,/^$/p" | grep -q '#920\]'; then
-			echo "   ok: both reference offset #920"
-		else
-			echo "   MISMATCH: stock uses #920 but candidate does not"
-			fail=1
-		fi
-	else
-		echo "   note: stock does not show #920 here; comparing full offset sets instead"
-	fi
-
-	echo "-- full offset-set diff (empty = identical layout)"
-	if diff -u /tmp/stock.off /tmp/cand.off; then
+if [ -n "$STOCK" ]; then
+    echo "=== Gate 2: struct offsets vs stock ==="
+    if ! extract_offsets "$STOCK" "$work/stock"; then
+        echo "Cannot inspect exfat_zeroed_cluster in reference. Stop." >&2
+        exit 1
+    fi
+    if ! grep -Eq '#(920|0x398)\]' "$work/stock.off"; then
+        echo "Missing expected s_fs_info offset 920 in reference."
+        fail=1
+    fi
+	echo "-- full offset-set diff (empty = matching offsets)"
+	if diff -u "$work/stock.off" "$work/cand.off"; then
 		echo "   ok: offset sets identical"
 	else
 		echo "   MISMATCH: struct offsets differ. Kernel config likely differs."
@@ -94,9 +101,15 @@ echo "=== srcversion ==="
 grep -ao 'srcversion=[0-9A-F]*' "$CAND" || echo "(none — genuine for GL.iNet stock, present for rebuilt)"
 echo
 
-if [ "$fail" -eq 0 ]; then
-	echo "RESULT: checks passed. Proceed per INSTALL.md (rename to exfat.ko on install)."
+if [ "$fail" -ne 0 ]; then
+    echo "RESULT: one or more checks FAILED. Do not load this module."
+    exit 1
+fi
+if [ -z "$STOCK" ]; then
+    echo "RESULT: incomplete. Repeat with a working reference module before loading."
+elif strings "$CAND" | grep '^version=6\.0\.0-vdl' >/dev/null; then
+    echo "RESULT: screening checks passed. Verify vdl/SHA256SUMS before manual rename."
+    echo "Use vdl/README.md for the VDL-specific installation and recovery steps."
 else
-	echo "RESULT: one or more checks FAILED. Do not load this module."
-	exit 1
+    echo "RESULT: screening checks passed. See INSTALL.md before loading."
 fi

@@ -23,6 +23,7 @@ firmware **4.8.4** (kernel 5.4.238), for bugs GL.iNet has not fixed.
 | Patch | Fixes | Kind |
 |---|---|---|
 | [`exfat/`](exfat/) | exFAT driver integer overflow ([CVE-2022-48665](https://nvd.nist.gov/vuln/detail/CVE-2022-48665)): directory entries are silently corrupted once a large exFAT disk passes ~1.1 TB | data corruption |
+| [`exfat/vdl/`](exfat/vdl/) | Optional 6.0.0-vdl1 build that defers zero writes during regular file growth and keeps the overflow fix. [Read the downgrade warning](exfat/vdl/#recovery). | storage performance |
 | [`mt_wifi/`](mt_wifi/) | Two bugs in MediaTek's proprietary `mt_wifi` Wi-Fi driver: a Wi-Fi password bypass (via the WPS element) and a pre-authentication router reboot | **security** |
 
 The exFAT fix is a data-integrity fix, not a security fix. The `mt_wifi` patch

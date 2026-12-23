@@ -20,6 +20,19 @@ if [ -z "$MOD" ] || [ ! -f "$MOD" ]; then
 	exit 2
 fi
 
+# The VDL release has its own trial and recovery procedure.
+case "$MOD" in
+    *.patched)
+        echo "Refusing .patched file. Verify it and rename manually per vdl/README.md."
+        exit 2
+        ;;
+esac
+if grep -q '^6\.0\.0-vdl' /sys/module/exfat/version 2>/dev/null ||
+   strings "$MOD" | grep -q '^version=6\.0\.0-vdl'; then
+    echo "VDL detected. Use vdl/README.md for installation and recovery."
+    exit 2
+fi
+
 # 1. vermagic gate
 VM=$(strings "$MOD" 2>/dev/null | sed -n 's/^vermagic=//p' | head -1)
 if [ "$VM" != "$EXPECT_VERMAGIC" ]; then

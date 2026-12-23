@@ -1,0 +1,628 @@
+diff --git a/dir.c b/dir.c
+index 07765a7..bdaa6a7 100644
+--- a/dir.c
++++ b/dir.c
+@@ -160,7 +160,7 @@ static int exfat_readdir(struct inode *inode, loff_t *cpos, struct exfat_dir_ent
+ 			if (!ep)
+ 				return -EIO;
+ 			dir_entry->size =
+-				le64_to_cpu(ep->dentry.stream.valid_size);
++				le64_to_cpu(ep->dentry.stream.size);
+ 			dir_entry->entry = dentry;
+ 			brelse(bh);
+ 
+diff --git a/exfat_fs.h b/exfat_fs.h
+index 0db1f25..b2aba21 100644
+--- a/exfat_fs.h
++++ b/exfat_fs.h
+@@ -17,7 +17,7 @@
+ #define EXFAT_SUPER_MAGIC       0x2011BAB0UL
+ #endif
+ 
+-#define EXFAT_VERSION		"6.0.0"
++#define EXFAT_VERSION		"6.0.0-vdl1"
+ 
+ #define EXFAT_ROOT_INO		1
+ 
+@@ -190,6 +190,7 @@ struct exfat_dir_entry {
+ 	unsigned char flags;
+ 	unsigned short attr;
+ 	loff_t size;
++	loff_t valid_size;
+ 	unsigned int num_subdirs;
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+ 	struct timespec64 atime;
+@@ -305,6 +306,8 @@ struct exfat_inode_info {
+ 	loff_t i_size_aligned;
+ 	/* on-disk position of directory entry or 0 */
+ 	loff_t i_pos;
++	/* Initialized prefix, in bytes. Writers hold i_rwsem. */
++	loff_t valid_size;
+ 	/* hash by i_location */
+ 	struct hlist_node i_hash_fat;
+ 	/* protect bmap against truncate */
+diff --git a/file.c b/file.c
+index 6e37277..677a908 100644
+--- a/file.c
++++ b/file.c
+@@ -11,41 +11,127 @@
+ #endif
+ #include <linux/compat.h>
+ #include <linux/blkdev.h>
++#include <linux/module.h>
++#include <linux/writeback.h>
++#include <linux/sched/signal.h>
++#include <linux/uio.h>
++#include <linux/mm.h>
+ 
+ #include "exfat_raw.h"
+ #include "exfat_fs.h"
+ 
++/*
++ * Linux 5.4 adaptation of the upstream DataLength / ValidDataLength
++ * split (202e869 and f21584e, linux-exfat-oot). This port targets
++ * arm64 Linux 5.4, with the buffer-head implementation from 6.0.0.
++ * i_rwsem serializes writers, s_lock protects FAT and bitmap changes.
++ */
++static bool lazy_extend = true;
++module_param(lazy_extend, bool, 0444);
++MODULE_PARM_DESC(lazy_extend, "Defer data writes when extending files");
++
++static int exfat_fill_gap(struct inode *inode, struct file *file, loff_t end);
++
++/* Undo any page-at-a-time growth if preparing a gap failed. */
++static void exfat_undo_growth(struct inode *inode, loff_t size)
++{
++	if (i_size_read(inode) <= size)
++		return;
++	down_write(&EXFAT_I(inode)->truncate_lock);
++	truncate_setsize(inode, size);
++	exfat_truncate(inode, size);
++	up_write(&EXFAT_I(inode)->truncate_lock);
++}
++
+ static int exfat_cont_expand(struct inode *inode, loff_t size)
+ {
+-	struct address_space *mapping = inode->i_mapping;
+-	loff_t start = i_size_read(inode), count = size - i_size_read(inode);
+-	int err, err2;
++	struct exfat_inode_info *ei = EXFAT_I(inode);
++	struct super_block *sb = inode->i_sb;
++	struct exfat_sb_info *sbi = EXFAT_SB(sb);
++	struct exfat_chain chain;
++	unsigned int count, needed, last = EXFAT_EOF_CLUSTER;
++	int err;
+ 
+-	err = generic_cont_expand_simple(inode, size);
++	err = inode_newsize_ok(inode, size);
+ 	if (err)
+ 		return err;
+ 
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0)
+-	inode->i_ctime = inode->i_mtime = current_time(inode);
+-#else
+-	inode->i_ctime = inode->i_mtime = CURRENT_TIME_SEC;
+-#endif
+-	mark_inode_dirty(inode);
++	/*
++	 * Shared mappings can dirty pages without ->write_end(). Such
++	 * mappings only exist after exfat_file_mmap initialized the file.
++	 * Keep the original eager extension while they can write.
++	 */
++	if (!lazy_extend || mapping_writably_mapped(inode->i_mapping)) {
++		loff_t old_size = i_size_read(inode);
+ 
+-	if (!IS_SYNC(inode))
+-		return 0;
++		err = exfat_fill_gap(inode, NULL, size);
++		if (err) {
++			exfat_undo_growth(inode, old_size);
++			return err;
++		}
++		goto dirty;
++	}
+ 
+-	err = filemap_fdatawrite_range(mapping, start, start + count - 1);
+-	err2 = sync_mapping_buffers(mapping);
+-	if (!err)
+-		err = err2;
+-	err2 = write_inode_now(inode, 1);
+-	if (!err)
+-		err = err2;
+-	if (err)
+-		return err;
++	mutex_lock(&sbi->s_lock);
++	count = EXFAT_B_TO_CLU_ROUND_UP(ei->i_size_ondisk, sbi);
++	needed = EXFAT_B_TO_CLU_ROUND_UP(size, sbi);
++	if (needed < count) {
++		err = -EIO;
++		goto out;
++	}
+ 
+-	return filemap_fdatawait_range(mapping, start, start + count - 1);
++	if (needed > count) {
++		exfat_set_volume_dirty(sb);
++		if (count) {
++			exfat_chain_set(&chain, ei->start_clu, count, ei->flags);
++			err = exfat_find_last_cluster(sb, &chain, &last);
++			if (err)
++				goto out;
++		}
++		exfat_chain_set(&chain, last == EXFAT_EOF_CLUSTER ?
++				EXFAT_EOF_CLUSTER : last + 1, 0, ei->flags);
++		err = exfat_alloc_cluster(inode, needed - count, &chain,
++					  inode_needs_sync(inode));
++		if (err)
++			goto out;
++
++		if (!count) {
++			ei->start_clu = chain.dir;
++		} else if (chain.flags == ALLOC_FAT_CHAIN) {
++			if (ei->flags == ALLOC_NO_FAT_CHAIN) {
++				err = exfat_chain_cont_cluster(sb, ei->start_clu, count);
++				if (err)
++					goto release;
++			}
++			err = exfat_ent_set(sb, last, chain.dir);
++			if (err)
++				goto release;
++		}
++		ei->flags = chain.flags;
++	}
++
++	ei->i_size_ondisk = round_up(size, sb->s_blocksize);
++	ei->i_size_aligned = ei->i_size_ondisk;
++	inode->i_blocks = round_up(size, sbi->cluster_size) >> 9;
++	/* Only the length grows. No new data is valid yet. */
++	i_size_write(inode, size);
++	mutex_unlock(&sbi->s_lock);
++dirty:
++	inode->i_ctime = inode->i_mtime = current_time(inode);
++	ei->attr |= ATTR_ARCHIVE;
++	mark_inode_dirty(inode);
++	if (IS_SYNC(inode)) {
++		err = filemap_write_and_wait(inode->i_mapping);
++		if (err)
++			return err;
++		return write_inode_now(inode, 1);
++	}
++	return 0;
++release:
++	exfat_free_cluster(inode, &chain);
++out:
++	mutex_unlock(&sbi->s_lock);
++	return err;
+ }
+ 
+ static bool exfat_allow_set_time(struct exfat_sb_info *sbi, struct inode *inode)
+@@ -150,6 +236,8 @@ int __exfat_truncate(struct inode *inode, loff_t new_size)
+ 		ei->start_clu = EXFAT_EOF_CLUSTER;
+ 	}
+ 
++	if (new_size < READ_ONCE(ei->valid_size))
++		WRITE_ONCE(ei->valid_size, new_size);
+ 	i_size_write(inode, new_size);
+ 
+ 	if (ei->type == TYPE_FILE)
+@@ -222,8 +310,7 @@ void exfat_truncate(struct inode *inode, loff_t size)
+ 	if (err)
+ 		goto write_size;
+ 
+-	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >>
+-				inode->i_blkbits;
++	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >> 9;
+ write_size:
+ 	aligned_size = i_size_read(inode);
+ 	if (aligned_size & (blocksize - 1)) {
+@@ -289,6 +376,7 @@ int exfat_setattr(struct dentry *dentry, struct iattr *attr)
+ 
+ 	if ((attr->ia_valid & ATTR_SIZE) &&
+ 	    attr->ia_size > i_size_read(inode)) {
++		inode_dio_wait(inode);
+ 		error = exfat_cont_expand(inode, attr->ia_size);
+ 		if (error || attr->ia_valid == ATTR_SIZE)
+ 			return error;
+@@ -352,6 +440,7 @@ int exfat_setattr(struct dentry *dentry, struct iattr *attr)
+ 	exfat_truncate_atime(&inode->i_atime);
+ 
+ 	if (attr->ia_valid & ATTR_SIZE) {
++		inode_dio_wait(inode);
+ 		error = exfat_block_truncate_page(inode, attr->ia_size);
+ 		if (error)
+ 			goto out;
+@@ -453,15 +542,106 @@ int exfat_file_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
+ #endif
+ }
+ 
++/*
++ * exFAT has one valid prefix, not arbitrary holes. Write zeros only
++ * between that prefix and the next write. Never skip a short write.
++ * Called with i_rwsem exclusive.
++ */
++static int exfat_fill_gap(struct inode *inode, struct file *file, loff_t end)
++{
++	struct address_space *mapping = inode->i_mapping;
++	const struct address_space_operations *ops = mapping->a_ops;
++	loff_t start = READ_ONCE(EXFAT_I(mapping->host)->valid_size);
++
++	while (start < end) {
++		unsigned int off = offset_in_page(start);
++		unsigned int n = min_t(loff_t, PAGE_SIZE - off, end - start);
++		struct page *page = NULL;
++		void *ctx = NULL;
++		int rc;
++
++		rc = ops->write_begin(file, mapping, start, n, 0, &page, &ctx);
++		if (rc)
++			return rc;
++		zero_user_segment(page, off, off + n);
++		rc = ops->write_end(file, mapping, start, n, n, page, ctx);
++		if (rc != n)
++			return rc < 0 ? rc : -EIO;
++		start += n;
++		balance_dirty_pages_ratelimited(mapping);
++		if (fatal_signal_pending(current))
++			return -EINTR;
++		cond_resched();
++	}
++	return 0;
++}
++
++static ssize_t exfat_file_write_iter(struct kiocb *iocb, struct iov_iter *iter)
++{
++	struct file *file = iocb->ki_filp;
++	struct inode *inode = file_inode(file);
++	loff_t start, valid, old_size;
++	ssize_t ret;
++
++	inode_lock(inode);
++	old_size = i_size_read(inode);
++	ret = generic_write_checks(iocb, iter);
++	if (ret <= 0)
++		goto out;
++	/* APPEND may have changed ki_pos. Include any partial sector. */
++	valid = READ_ONCE(EXFAT_I(inode)->valid_size);
++	start = min(valid, iocb->ki_pos);
++	if (iocb->ki_pos > valid) {
++		ret = exfat_fill_gap(inode, file, iocb->ki_pos);
++		if (ret)
++			goto out;
++	}
++	ret = __generic_file_write_iter(iocb, iter);
++out:
++	if (ret <= 0 && ret != -EIOCBQUEUED)
++		exfat_undo_growth(inode, old_size);
++	inode_unlock(inode);
++	if (ret > 0 && ((iocb->ki_flags & IOCB_DSYNC) || IS_SYNC(inode))) {
++		int err = vfs_fsync_range(file, start, iocb->ki_pos - 1,
++					   !(iocb->ki_flags & IOCB_SYNC));
++		if (err)
++			return err;
++	}
++	return ret;
++}
++
++/* mmap_lock is already held. Never wait for i_rwsem in reverse order.
++ * Include read-only MAP_SHARED mappings that may later get PROT_WRITE.
++ * Materialize the entire tail to cover mremap and later faults. */
++static int exfat_file_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	struct inode *inode = file_inode(file);
++	int err = 0;
++
++	if ((vma->vm_flags & (VM_SHARED | VM_MAYWRITE)) ==
++	    (VM_SHARED | VM_MAYWRITE)) {
++		if (!sb_start_write_trylock(inode->i_sb))
++			return -EAGAIN;
++		if (!inode_trylock(inode)) {
++			sb_end_write(inode->i_sb);
++			return -EAGAIN;
++		}
++		err = exfat_fill_gap(inode, file, i_size_read(inode));
++		inode_unlock(inode);
++		sb_end_write(inode->i_sb);
++	}
++	return err ?: generic_file_mmap(file, vma);
++}
++
+ const struct file_operations exfat_file_operations = {
+ 	.llseek		= generic_file_llseek,
+ 	.read_iter	= generic_file_read_iter,
+-	.write_iter	= generic_file_write_iter,
++	.write_iter	= exfat_file_write_iter,
+ 	.unlocked_ioctl = exfat_ioctl,
+ #ifdef CONFIG_COMPAT
+ 	.compat_ioctl = exfat_compat_ioctl,
+ #endif
+-	.mmap		= generic_file_mmap,
++	.mmap		= exfat_file_mmap,
+ 	.fsync		= exfat_file_fsync,
+ 	.splice_read	= generic_file_splice_read,
+ 	.splice_write	= iter_file_splice_write,
+diff --git a/inode.c b/inode.c
+index f3dbeb3..7b1dd69 100644
+--- a/inode.c
++++ b/inode.c
+@@ -75,8 +75,9 @@ int __exfat_write_inode(struct inode *inode, int sync)
+ 	if (ei->start_clu == EXFAT_EOF_CLUSTER)
+ 		on_disk_size = 0;
+ 
+-	ep2->dentry.stream.valid_size = cpu_to_le64(on_disk_size);
+-	ep2->dentry.stream.size = ep2->dentry.stream.valid_size;
++	ep2->dentry.stream.size = cpu_to_le64(on_disk_size);
++	ep2->dentry.stream.valid_size =
++		cpu_to_le64(min_t(u64, READ_ONCE(ei->valid_size), on_disk_size));
+ 	if (on_disk_size) {
+ 		ep2->dentry.stream.flags = ei->flags;
+ 		ep2->dentry.stream.start_clu = cpu_to_le32(ei->start_clu);
+@@ -224,7 +225,7 @@ static int exfat_map_cluster(struct inode *inode, unsigned int clu_offset,
+ 		*clu = new_clu.dir;
+ 
+ 		inode->i_blocks +=
+-			num_to_be_allocated << sbi->sect_per_clus_bits;
++			(u64)num_to_be_allocated << (sbi->cluster_size_bits - 9);
+ 
+ 		/*
+ 		 * Move *clu pointer along FAT chains (hole care) because the
+@@ -267,8 +268,8 @@ static int exfat_map_new_buffer(struct exfat_inode_info *ei,
+ 	return 0;
+ }
+ 
+-static int exfat_get_block(struct inode *inode, sector_t iblock,
+-		struct buffer_head *bh_result, int create)
++static int __exfat_get_block(struct inode *inode, sector_t iblock,
++		struct buffer_head *bh_result, int create, bool page_io)
+ {
+ 	struct exfat_inode_info *ei = EXFAT_I(inode);
+ 	struct super_block *sb = inode->i_sb;
+@@ -277,14 +278,36 @@ static int exfat_get_block(struct inode *inode, sector_t iblock,
+ 	int err = 0;
+ 	unsigned long mapped_blocks = 0;
+ 	unsigned int cluster, sec_offset;
+-	sector_t last_block;
++	sector_t last_block, full;
+ 	sector_t phys = 0;
+-	loff_t pos;
++	loff_t pos, valid;
++	unsigned int partial;
++	bool boundary;
+ 
+ 	mutex_lock(&sbi->s_lock);
+ 	last_block = EXFAT_B_TO_BLK_ROUND_UP(i_size_read(inode), sb);
+-	if (iblock >= last_block && !create)
++	valid = READ_ONCE(ei->valid_size);
++	full = valid >> inode->i_blkbits;
++	partial = valid & (sb->s_blocksize - 1);
++	boundary = partial && iblock == full;
++
++	/* Unwritten blocks are allocated, but read back as holes. Never
++	 * return a multi-block mapping that straddles ValidDataLength. */
++	if (!create && (iblock >= last_block || iblock >= full + !!partial))
+ 		goto done;
++	if (iblock < full)
++		max_blocks = min_t(sector_t, max_blocks, full - iblock);
++	if (boundary) {
++		max_blocks = 1;
++		if (!page_io && !create)
++			goto done;
++		/* mpage's temporary head has no page buffer ring. Force
++		 * block_read_full_page to supply actual page buffers. */
++		if (page_io && !bh_result->b_this_page) {
++			err = -EAGAIN;
++			goto unlock_ret;
++		}
++	}
+ 
+ 	/* Is this block already allocated? */
+ 	err = exfat_map_cluster(inode, iblock >> sbi->sect_per_clus_bits,
+@@ -308,7 +331,7 @@ static int exfat_get_block(struct inode *inode, sector_t iblock,
+ 	max_blocks = min(mapped_blocks, max_blocks);
+ 
+ 	/* Treat newly added block / cluster */
+-	if (iblock < last_block)
++	if (iblock < full + !!partial)
+ 		create = 0;
+ 
+ 	if (create || buffer_delay(bh_result)) {
+@@ -330,6 +353,23 @@ static int exfat_get_block(struct inode *inode, sector_t iblock,
+ 	if (buffer_delay(bh_result))
+ 		clear_buffer_delay(bh_result);
+ 	map_bh(bh_result, sb, phys);
++	if (boundary && page_io && !PageUptodate(bh_result->b_page) &&
++	    !buffer_uptodate(bh_result)) {
++		unsigned int off = offset_in_page(iblock << inode->i_blkbits);
++
++		/* Preserve the initialized prefix on a cold partial-block
++		 * write too. Never make the stale sector suffix visible. */
++		bh_result->b_size = sb->s_blocksize;
++		ll_rw_block(REQ_OP_READ, 0, 1, &bh_result);
++		wait_on_buffer(bh_result);
++		if (!buffer_uptodate(bh_result)) {
++			clear_buffer_mapped(bh_result);
++			err = -EIO;
++			goto unlock_ret;
++		}
++		zero_user_segment(bh_result->b_page, off + partial,
++				  off + sb->s_blocksize);
++	}
+ done:
+ 	bh_result->b_size = EXFAT_BLK_TO_B(max_blocks, sb);
+ unlock_ret:
+@@ -337,6 +377,18 @@ unlock_ret:
+ 	return err;
+ }
+ 
++static int exfat_get_block(struct inode *inode, sector_t iblock,
++		struct buffer_head *bh, int create)
++{
++	return __exfat_get_block(inode, iblock, bh, create, false);
++}
++
++static int exfat_get_block_page(struct inode *inode, sector_t iblock,
++		struct buffer_head *bh, int create)
++{
++	return __exfat_get_block(inode, iblock, bh, create, true);
++}
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 0)
+ static int exfat_read_folio(struct file *file, struct folio *folio)
+ {
+@@ -345,7 +397,7 @@ static int exfat_read_folio(struct file *file, struct folio *folio)
+ #else
+ static int exfat_readpage(struct file *file, struct page *page)
+ {
+-	return mpage_readpage(page, exfat_get_block);
++	return mpage_readpage(page, exfat_get_block_page);
+ }
+ #endif
+ 
+@@ -358,7 +410,7 @@ static void exfat_readahead(struct readahead_control *rac)
+ static int exfat_readpages(struct file *file, struct address_space *mapping,
+ 		struct list_head *pages, unsigned int nr_pages)
+ {
+-	return mpage_readpages(mapping, pages, nr_pages, exfat_get_block);
++	return mpage_readpages(mapping, pages, nr_pages, exfat_get_block_page);
+ }
+ #endif
+ 
+@@ -407,7 +459,7 @@ static int exfat_write_begin(struct file *file, struct address_space *mapping,
+ 			       &EXFAT_I(mapping->host)->i_size_ondisk);
+ #else
+ 	ret = cont_write_begin(file, mapping, pos, len, flags, pagep, fsdata,
+-			       exfat_get_block,
++			       exfat_get_block_page,
+ 			       &EXFAT_I(mapping->host)->i_size_ondisk);
+ #endif
+ 	if (ret < 0)
+@@ -422,9 +474,25 @@ static int exfat_write_end(struct file *file, struct address_space *mapping,
+ {
+ 	struct inode *inode = mapping->host;
+ 	struct exfat_inode_info *ei = EXFAT_I(inode);
++	loff_t old_size = i_size_read(inode);
++	bool advanced = false;
+ 	int err;
+ 
+-	err = generic_write_end(file, mapping, pos, len, copied, pagep, fsdata);
++	/* As in 5.4 generic_write_end, publish the new lengths under
++	 * the page lock, then mark the inode dirty after unlocking. */
++	err = block_write_end(file, mapping, pos, len, copied, pagep, fsdata);
++	if (err > 0 && pos + err > READ_ONCE(ei->valid_size)) {
++		WRITE_ONCE(ei->valid_size, pos + err);
++		advanced = true;
++	}
++	if (err > 0 && pos + err > old_size)
++		i_size_write(inode, pos + err);
++	unlock_page(pagep);
++	put_page(pagep);
++	if (err > 0 && old_size < pos)
++		pagecache_isize_extended(inode, old_size, pos);
++	if (advanced || i_size_read(inode) != old_size)
++		mark_inode_dirty(inode);
+ 
+ 	if (ei->i_size_aligned < i_size_read(inode)) {
+ 		exfat_fs_error(inode->i_sb,
+@@ -463,6 +531,11 @@ static ssize_t exfat_direct_IO(struct kiocb *iocb, struct iov_iter *iter,
+ 	int rw = iov_iter_rw(iter);
+ 	ssize_t ret;
+ 
++	/* Direct I/O bypasses write_end and the partial sector fixup. */
++	if (size > round_down(READ_ONCE(EXFAT_I(inode)->valid_size),
++			      i_blocksize(inode)))
++		return 0;
++
+ 	if (rw == WRITE) {
+ 		/*
+ 		 * FIXME: blockdev_direct_IO() doesn't use ->write_begin(),
+@@ -511,7 +584,7 @@ static sector_t exfat_aop_bmap(struct address_space *mapping, sector_t block)
+  */
+ int exfat_block_truncate_page(struct inode *inode, loff_t from)
+ {
+-	return block_truncate_page(inode->i_mapping, from, exfat_get_block);
++	return block_truncate_page(inode->i_mapping, from, exfat_get_block_page);
+ }
+ 
+ static const struct address_space_operations exfat_aops = {
+@@ -601,6 +674,7 @@ static int exfat_fill_inode(struct inode *inode, struct exfat_dir_entry *info)
+ 	ei->start_clu = info->start_clu;
+ 	ei->flags = info->flags;
+ 	ei->type = info->type;
++	ei->valid_size = info->valid_size;
+ 
+ 	ei->version = 0;
+ 	ei->hint_stat.eidx = 0;
+@@ -646,8 +720,7 @@ static int exfat_fill_inode(struct inode *inode, struct exfat_dir_entry *info)
+ 
+ 	exfat_save_attr(inode, info->attr);
+ 
+-	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >>
+-				inode->i_blkbits;
++	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >> 9;
+ 	inode->i_mtime = info->mtime;
+ 	inode->i_ctime = info->mtime;
+ 	ei->i_crtime = info->crtime;
+diff --git a/namei.c b/namei.c
+index 3342f29..5f29696 100644
+--- a/namei.c
++++ b/namei.c
+@@ -411,10 +411,11 @@ static int exfat_find_empty_entry(struct inode *inode,
+ 
+ 		/* directory inode should be updated in here */
+ 		i_size_write(inode, size);
++		ei->valid_size = size;
+ 		ei->i_size_ondisk += sbi->cluster_size;
+ 		ei->i_size_aligned += sbi->cluster_size;
+ 		ei->flags = p_dir->flags;
+-		inode->i_blocks += 1 << sbi->sect_per_clus_bits;
++		inode->i_blocks += sbi->cluster_size >> 9;
+ 	}
+ 
+ 	return dentry;
+@@ -562,6 +563,7 @@ static int exfat_add_entry(struct inode *inode, const char *path,
+ 		info->size = clu_size;
+ 		info->num_subdirs = EXFAT_MIN_SUBDIR;
+ 	}
++	info->valid_size = info->size;
+ 	memset(&info->crtime, 0, sizeof(info->crtime));
+ 	memset(&info->mtime, 0, sizeof(info->mtime));
+ 	memset(&info->atime, 0, sizeof(info->atime));
+@@ -701,7 +703,14 @@ static int exfat_find(struct inode *dir, struct qstr *qname,
+ 
+ 	info->type = exfat_get_entry_type(ep);
+ 	info->attr = le16_to_cpu(ep->dentry.file.attr);
+-	info->size = le64_to_cpu(ep2->dentry.stream.valid_size);
++	info->size = le64_to_cpu(ep2->dentry.stream.size);
++	info->valid_size = le64_to_cpu(ep2->dentry.stream.valid_size);
++	if (info->size < 0 || info->size > sb->s_maxbytes ||
++	    info->valid_size < 0 || info->valid_size > info->size ||
++	    (info->type == TYPE_DIR && info->valid_size != info->size)) {
++		exfat_free_dentry_set(es, false);
++		return -EIO;
++	}
+ 	if ((info->type == TYPE_FILE) && (info->size == 0)) {
+ 		info->flags = ALLOC_NO_FAT_CHAIN;
+ 		info->start_clu = EXFAT_EOF_CLUSTER;
+@@ -1391,6 +1400,7 @@ static int __exfat_rename(struct inode *old_parent_inode,
+ 				ret = -EIO;
+ 			}
+ 
++			new_ei->valid_size = 0;
+ 			i_size_write(new_inode, 0);
+ 			new_ei->start_clu = EXFAT_EOF_CLUSTER;
+ 			new_ei->flags = ALLOC_NO_FAT_CHAIN;
+diff --git a/super.c b/super.c
+index c5d55b0..79481e6 100644
+--- a/super.c
++++ b/super.c
+@@ -632,10 +632,10 @@ static int exfat_read_root(struct inode *inode)
+ 	inode->i_op = &exfat_dir_inode_operations;
+ 	inode->i_fop = &exfat_dir_operations;
+ 
+-	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >>
+-				inode->i_blkbits;
++	inode->i_blocks = round_up(i_size_read(inode), sbi->cluster_size) >> 9;
+ 	ei->i_pos = ((loff_t)sbi->root_dir << 32) | 0xffffffff;
+ 	ei->i_size_aligned = i_size_read(inode);
++	ei->valid_size = i_size_read(inode);
+ 	ei->i_size_ondisk = i_size_read(inode);
+ 
+ 	exfat_save_attr(inode, ATTR_SUBDIR);

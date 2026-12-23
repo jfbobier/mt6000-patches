@@ -16,7 +16,12 @@ Run on your **PC** unless noted otherwise.
 | `verify-module.sh` | PC | Vermagic + struct-offset + fix-presence checks. Pass your stock module as 2nd arg for the full ABI comparison. |
 | `install-module.sh` | **router** | Saves a rollback, vermagic-gates, and loads the module **in memory only**. Never makes it permanent. |
 
-## Typical flow
+For [6.0.0-vdl1](../vdl/) use `bash scripts/build-vdl.sh` from
+`exfat/` or add `test` for the ARM64 regression suite. Follow the
+[VDL guide](../vdl/#trial-and-installation) for the manual rename and
+installation. The existing install helper is for the baseline build.
+
+## Typical flow for 6.0.0
 
 On the PC:
 
